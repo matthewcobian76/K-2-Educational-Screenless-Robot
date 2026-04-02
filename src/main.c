@@ -1,35 +1,33 @@
-#include "main.h"
+#include "BOARD.h"
+#include "stm32f4xx_ll_gpio.h"
 #include "gpio.h"
-#include "Uart.h"
-// include other CubeMX init headers as needed
+#include "stm32f4xx_hal_gpio_ex.h"
+#include "app.h"
+#include "stm32f4xx_hal_gpio.h"
+#include "board_pins.h"
 
-/*  CODE BEGIN Includes */
-#include "app.h"   
-/*  CODE END Includes */
+#if !ROBOT_TESTBENCH
+#include "Uart.h"
+#endif
+
+void SystemClock_Config(void);
 
 int main(void)
 {
-  HAL_Init();
-  SystemClock_Config();
+    HAL_Init();
+    SystemClock_Config();
 
-  MX_GPIO_Init();
-  MX_USART6_UART_Init();  // <-- must exist if using USART6
-  // MX_TIMx_Init();       // optional if you use a timer, but our code uses HAL_GetTick()
+    MX_GPIO_Init();
 
-  /*  CODE BEGIN 2 */
-  App_Init();    // initialize FSM/parser/executor state
-  App_Start();   // start USART6 RX interrupt
-  /*  CODE END 2 */
+#if !ROBOT_TESTBENCH
+    MX_USART6_UART_Init();
+#endif
 
-  while (1)
-  {
-    /* CODE BEGIN WHILE */
-    App_Task();   // run the app "scheduler": parse bytes, run executor, dispatch events
+    App_Init();
+    App_Start();
 
-    // optional: sleep until next interrupt to reduce CPU use
-    // __WFI();
-    /* USER CODE END WHILE */
-
-    /*  CODE BEGIN 3 */
-  }
+    while (1)
+    {
+        App_Task();
+    }
 }

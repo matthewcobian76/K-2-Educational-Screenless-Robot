@@ -28,3 +28,7 @@ void Actuators_LedPatternA(uint8_t param);
 void Actuators_LedPatternB(uint8_t param);
 void Actuators_BeepStart(uint8_t param);
 void Actuators_BeepStop(void);
+
+void Actuators_ShowOpcode(uint8_t opcode);
+void Actuators_SetCommandColor(uint8_t opcode);
+void Actuators_RestoreStateColor(void);
