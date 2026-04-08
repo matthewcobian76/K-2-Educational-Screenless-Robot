@@ -14,9 +14,9 @@
 #define BEEP_MS_DEFAULT      600u
 
 #if ROBOT_TESTBENCH
-#define FWD_MS_UNIT          1200u
-#define TURN_MS_90           900u
-#define SPIN_MS_360          1800u
+#define FWD_MS_UNIT          3000u
+#define TURN_MS_90           1800u
+#define SPIN_MS_360          3600u
 #endif
 
 static Cmd prog[MAX_CMDS];
@@ -66,7 +66,6 @@ void Executor_Load(const Cmd *cmds, uint8_t n)
 
 static void StopCmd(const Cmd *c)
 {
-    /* Stop time-based outputs */
     switch (c->op) {
 #if ROBOT_TESTBENCH
         case 1: /* forward */
@@ -79,6 +78,7 @@ static void StopCmd(const Cmd *c)
         case 6: /* beep */
             Actuators_BeepStop();
             break;
+
         default:
             break;
     }
@@ -94,17 +94,26 @@ static void StartCmd(const Cmd *c)
            (unsigned)i_cmd,
            (unsigned)c->op,
            (unsigned)c->param);
-#endif
 
-#if ROBOT_TESTBENCH
-    if (c->op >= 1 && c->op <= 7) {
+    if (c->op <= 7) {
         Actuators_ShowOpcode(c->op);
+        Actuators_ShowBasicCommand(c->op);
+    }
+
+    if (c->op >= 4) {
+        Actuators_SetCommandColor(c->op);
+    } else {
+        Actuators_RestoreStateColor();
     }
 #endif
 
     switch (c->op) {
         case 0: /* NOP */
-            /* do nothing; executor will advance immediately */
+#if ROBOT_TESTBENCH
+            remaining_ms = 700;   /* visible pause for NOP LED */
+#else
+            remaining_ms = 0;
+#endif
             break;
 
         case 1: /* Forward */
@@ -198,10 +207,7 @@ int Executor_Tick10ms(void)
 {
     if (prog_len == 0) return 1;
 
-    /* Keep advancing through NOPs immediately */
-    while (prog[i_cmd].op == 0) {
-        if (Advance()) return 1;
-    }
+    
 
     #if !ROBOT_TESTBENCH
     if (waiting_for_motion) {

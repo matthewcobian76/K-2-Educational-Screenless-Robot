@@ -1,5 +1,6 @@
 #include "actuators.h"
 #include "board_pins.h"
+#include "uln2003.h"
 #include <stdio.h>
 
 #if !ROBOT_TESTBENCH
@@ -10,14 +11,22 @@
 static uint8_t s_motion_active = 0u;
 static RobotState_t s_last_state = ST_INIT;
 
+/* ---------- private helpers ---------- */
+static void CmdLeds_AllOff(void);
+static void RGB_ChannelWrite(GPIO_TypeDef *port, uint16_t pin, uint8_t on);
+static void RGB_Set(uint8_t r, uint8_t g, uint8_t b);
+
 static void Led1_Write(GPIO_PinState s)
 {
     HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, s);
 }
 
-static void Led1_Toggle(void)
+static void CmdLeds_AllOff(void)
 {
-    HAL_GPIO_TogglePin(LED1_GPIO_Port, LED1_Pin);
+    HAL_GPIO_WritePin(CMD_FWD_GPIO_Port,   CMD_FWD_Pin,   GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(CMD_LEFT_GPIO_Port,  CMD_LEFT_Pin,  GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(CMD_RIGHT_GPIO_Port, CMD_RIGHT_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(CMD_NOP_GPIO_Port,   CMD_NOP_Pin,   GPIO_PIN_RESET);
 }
 
 static void RGB_ChannelWrite(GPIO_TypeDef *port, uint16_t pin, uint8_t on)
@@ -40,22 +49,22 @@ void Actuators_RestoreStateColor(void)
 {
     switch (s_last_state) {
         case ST_INIT:
-            RGB_Set(1,1,1);   // white
+            RGB_Set(1,1,1);   /* white */
             break;
         case ST_IDLE_EMPTY:
-            RGB_Set(0,0,0);   // off
+            RGB_Set(0,0,0);   /* off */
             break;
         case ST_PROGRAMMING:
-            RGB_Set(0,0,1);   // blue
+            RGB_Set(0,0,1);   /* blue */
             break;
         case ST_IDLE_PROGRAMMED:
-            RGB_Set(0,1,0);   // green
+            RGB_Set(0,1,0);   /* green */
             break;
         case ST_ACTION:
-            RGB_Set(0,1,1);   // cyan
+            RGB_Set(0,1,1);   /* cyan */
             break;
         case ST_ERROR:
-            RGB_Set(1,0,0);   // red
+            RGB_Set(1,0,0);   /* red */
             break;
         default:
             RGB_Set(0,0,0);
@@ -66,14 +75,13 @@ void Actuators_RestoreStateColor(void)
 void Actuators_SetCommandColor(uint8_t opcode)
 {
     switch (opcode) {
-        case 1: RGB_Set(1,1,0); break; // forward = yellow
-        case 2: RGB_Set(1,0,1); break; // left = magenta
-        case 3: RGB_Set(1,1,0); break; // right = yellow/orange-ish
-        case 4: RGB_Set(1,0,1); break; // spin = purple
-        case 5: RGB_Set(0,1,0); break; // LED_A = green
-        case 6: RGB_Set(1,0,0); break; // beep = red
-        case 7: RGB_Set(0,0,1); break; // LED_B = blue
-        default: Actuators_RestoreStateColor(); break;
+        case 4: RGB_Set(1,0,1); break; /* spin */
+        case 5: RGB_Set(1,1,0); break; /* LED_A */
+        case 6: RGB_Set(1,0,0); break; /* beep */
+        case 7: RGB_Set(0,0,1); break; /* LED_B */
+        default:
+            Actuators_RestoreStateColor();
+            break;
     }
 }
 
@@ -89,6 +97,29 @@ void Actuators_ShowOpcode(uint8_t opcode)
     }
 }
 
+void Actuators_ShowBasicCommand(uint8_t opcode)
+{
+    CmdLeds_AllOff();
+
+    switch (opcode) {
+        case 0:
+            HAL_GPIO_WritePin(CMD_NOP_GPIO_Port, CMD_NOP_Pin, GPIO_PIN_SET);
+            break;
+        case 1:
+            HAL_GPIO_WritePin(CMD_FWD_GPIO_Port, CMD_FWD_Pin, GPIO_PIN_SET);
+            break;
+        case 2:
+            HAL_GPIO_WritePin(CMD_LEFT_GPIO_Port, CMD_LEFT_Pin, GPIO_PIN_SET);
+            break;
+        case 3:
+            HAL_GPIO_WritePin(CMD_RIGHT_GPIO_Port, CMD_RIGHT_Pin, GPIO_PIN_SET);
+            break;
+        default:
+            /* opcodes 4..7 do not use dedicated command LEDs */
+            break;
+    }
+}
+
 void Actuators_Init(void)
 {
 #if !ROBOT_TESTBENCH
@@ -96,7 +127,12 @@ void Actuators_Init(void)
     Stepper_SetStepFreqHz(800);
 #endif
 
+#if ROBOT_TESTBENCH
+    ULN2003_Init();
+#endif
+
     Led1_Write(GPIO_PIN_RESET);
+    CmdLeds_AllOff();
     s_motion_active = 0u;
     s_last_state = ST_INIT;
     Actuators_RestoreStateColor();
@@ -130,6 +166,7 @@ void Actuators_SetIndicator(RobotState_t st)
 
 void Actuators_StopAll(void)
 {
+    CmdLeds_AllOff();
     Actuators_StopMotion();
     Actuators_BeepStop();
 }
@@ -137,11 +174,13 @@ void Actuators_StopAll(void)
 void Actuators_StopMotion(void)
 {
 #if ROBOT_TESTBENCH
+    ULN2003_Stop();
     if (s_motion_active) {
         s_motion_active = 0u;
         printf("[ACT] motion complete\r\n");
-        Actuators_RestoreStateColor();
     }
+    CmdLeds_AllOff();
+    Actuators_RestoreStateColor();
 #else
     Stepper_Stop();
 #endif
@@ -150,9 +189,10 @@ void Actuators_StopMotion(void)
 void Actuators_Forward(uint32_t steps)
 {
 #if ROBOT_TESTBENCH
+    (void)steps;
     s_motion_active = 1u;
-    Actuators_SetCommandColor(1);
-    printf("[ACT] FORWARD placeholder, scale=%lu\r\n", (unsigned long)steps);
+    ULN2003_StartCW();
+    printf("[ACT] FORWARD motor CW\r\n");
 #else
     Stepper_Move(steps, 0, 0);
 #endif
@@ -161,9 +201,10 @@ void Actuators_Forward(uint32_t steps)
 void Actuators_TurnLeft90(uint32_t steps)
 {
 #if ROBOT_TESTBENCH
+    (void)steps;
     s_motion_active = 1u;
-    Actuators_SetCommandColor(2);
-    printf("[ACT] TURN LEFT placeholder, scale=%lu\r\n", (unsigned long)steps);
+    ULN2003_StartCCW();
+    printf("[ACT] LEFT motor CCW\r\n");
 #else
     Stepper_Move(steps, 1, 0);
 #endif
@@ -172,9 +213,10 @@ void Actuators_TurnLeft90(uint32_t steps)
 void Actuators_TurnRight90(uint32_t steps)
 {
 #if ROBOT_TESTBENCH
+    (void)steps;
     s_motion_active = 1u;
-    Actuators_SetCommandColor(3);
-    printf("[ACT] TURN RIGHT placeholder, scale=%lu\r\n", (unsigned long)steps);
+    ULN2003_StartCW();
+    printf("[ACT] RIGHT motor CW\r\n");
 #else
     Stepper_Move(steps, 0, 1);
 #endif
@@ -183,9 +225,11 @@ void Actuators_TurnRight90(uint32_t steps)
 void Actuators_Spin(uint32_t steps)
 {
 #if ROBOT_TESTBENCH
+    (void)steps;
     s_motion_active = 1u;
     Actuators_SetCommandColor(4);
-    printf("[ACT] SPIN placeholder, scale=%lu\r\n", (unsigned long)steps);
+    ULN2003_StartCCW();
+    printf("[ACT] SPIN motor CCW\r\n");
 #else
     Stepper_Move(steps, 0, 1);
 #endif

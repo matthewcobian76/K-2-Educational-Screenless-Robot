@@ -32,3 +32,4 @@ void Actuators_BeepStop(void);
 void Actuators_ShowOpcode(uint8_t opcode);
 void Actuators_SetCommandColor(uint8_t opcode);
 void Actuators_RestoreStateColor(void);
+void Actuators_ShowBasicCommand(uint8_t opcode);

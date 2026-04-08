@@ -53,6 +53,23 @@
 #define RGB_B_GPIO_Port         GPIOB
 #define RGB_B_Pin               GPIO_PIN_10  // CN9 D6
 
+/* -------------------- Command LEDs -------------------- */
+/* Active-high external LEDs:
+ * MCU pin -> resistor -> LED anode, LED cathode -> GND
+ */
+
+#define CMD_FWD_GPIO_Port      GPIOA
+#define CMD_FWD_Pin            GPIO_PIN_7
+
+#define CMD_LEFT_GPIO_Port     GPIOA
+#define CMD_LEFT_Pin           GPIO_PIN_6
+
+#define CMD_RIGHT_GPIO_Port    GPIOA
+#define CMD_RIGHT_Pin          GPIO_PIN_4
+
+#define CMD_NOP_GPIO_Port      GPIOB
+#define CMD_NOP_Pin            GPIO_PIN_0
+
 /* Set this after checking your actual encoder part */
 #define RGB_LED_COMMON_ANODE    1   /* 1 = common anode, 0 = common cathode */
 
@@ -75,3 +92,31 @@
  * For the final hardware path, make sure TIM1 / TIM4 exist in your CubeMX files.
  * The test-bench path does not require the real stepper or speaker timers to run.
  */
+
+
+ /* -------------------- ULN2003 single-motor test bench -------------------- */
+#define ULN2003_IN1_GPIO_Port   GPIOC
+#define ULN2003_IN1_Pin         GPIO_PIN_8
+
+#define ULN2003_IN2_GPIO_Port   GPIOC
+#define ULN2003_IN2_Pin         GPIO_PIN_9
+
+#define ULN2003_IN3_GPIO_Port   GPIOA
+#define ULN2003_IN3_Pin         GPIO_PIN_8
+
+#define ULN2003_IN4_GPIO_Port   GPIOA
+#define ULN2003_IN4_Pin         GPIO_PIN_9
+
+
+/* -------------------- PISO / IR programming interface -------------------- */
+#define PISO_CLK_GPIO_Port      GPIOA
+#define PISO_CLK_Pin            GPIO_PIN_10   /* D2 */
+
+#define PISO_SHLD_GPIO_Port     GPIOB
+#define PISO_SHLD_Pin           GPIO_PIN_3    /* D3 */
+
+#define PISO_IR_GPIO_Port       GPIOC
+#define PISO_IR_Pin             GPIO_PIN_1    /* A4, ADC input */
+
+#define PISO_BIT_COUNT          16u
+#define PISO_ADC_THRESHOLD      1800u   /* starting guess; tune later */
