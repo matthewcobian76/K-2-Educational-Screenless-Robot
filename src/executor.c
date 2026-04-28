@@ -1,80 +1,161 @@
 #include "executor.h"
 #include "actuators.h"
-#include "stepper.h"
-#include "board_pins.h"
 
 #include <stdio.h>
+#include <stdint.h>
 
-/* ---- Will need to tune these later by experiment ---- */
-#define STEPS_FORWARD_UNIT   2000u   /* "one forward tile" (example) */
-#define STEPS_TURN_90        1000u   /* "90 degree turn" (example) */
-#define STEPS_SPIN_360       (STEPS_TURN_90 * 4u)
+/*
+ * executor.c
+ *
+ * This file runs the stored command program while the robot is in ST_ACTION.
+ *
+ * Final execution model:
+ *   - The executor owns a local copy of the command list.
+ *   - One command is active at a time.
+ *   - Each command runs for a time duration.
+ *   - App_Task() calls Executor_Tick10ms() every 10 ms while in ACTION state.
+ *   - When the final command completes, the executor reports "done" so the
+ *     FSM can return to ST_IDLE_PROGRAMMED.
+ *
+ * Important final-design note:
+ * The older version of this file supported:
+ *   - a ROBOT_TESTBENCH split
+ *   - a STEP/DIR-style motion path
+ *   - waiting on Stepper_IsBusy()
+ *
+ * The final robot no longer uses that architecture.
+ * Motion is now time-based and the dual ULN2003 stepping is serviced by
+ * ULN2003_Task() elsewhere in the application loop.
+ */
 
-#define LED_MS_DEFAULT       700u
-#define BEEP_MS_DEFAULT      600u
+/*
+ * Timing constants
+ *
+ * These are first-pass timing values for how long each command should run.
+ * They will likely need tuning on the real robot once both motors are mounted.
+ *
+ * NOP_MS_DEFAULT:
+ *   Visible pause for a NOP command.
+ *
+ * FWD_MS_UNIT:
+ *   Base forward motion time for param = 1.
+ *
+ * TURN_MS_90:
+ *   Approximate time for a 90-degree pivot turn.
+ *
+ * SPIN_MS_360:
+ *   Approximate time for a full spin in place.
+ *
+ * LED_MS_DEFAULT / BEEP_MS_DEFAULT:
+ *   Default durations for non-motion actions.
+ */
+#define NOP_MS_DEFAULT      400u
+#define FWD_MS_UNIT        3000u
+#define TURN_MS_90         1800u
+#define SPIN_MS_360        3600u
 
-#if ROBOT_TESTBENCH
-#define FWD_MS_UNIT          3000u
-#define TURN_MS_90           1800u
-#define SPIN_MS_360          3600u
-#endif
+#define LED_MS_DEFAULT      700u
+#define BEEP_MS_DEFAULT     600u
 
+/*
+ * Executor state
+ *
+ * prog:
+ *   Local copy of the currently loaded program.
+ *
+ * prog_len:
+ *   Number of valid commands currently loaded.
+ *
+ * i_cmd:
+ *   Index of the command currently being executed.
+ *
+ * remaining_ms:
+ *   Time left for the active command.
+ */
 static Cmd prog[MAX_CMDS];
 static uint8_t prog_len = MAX_CMDS;
-
 static uint8_t i_cmd = 0;
 
-/* For time-based non-motion actions */
+/* Time remaining for the current command */
 static int32_t remaining_ms = 0;
 
-/* For motion actions: wait until stepper finishes */
-static uint8_t waiting_for_motion = 0;
-
-static uint32_t scale_steps(uint32_t base, uint8_t param)
-{
-    /* Use param as a multiplier if you want. If param=0 treat as 1. */
-    uint32_t k = (param == 0) ? 1u : (uint32_t)param;
-    return base * k;
-}
-
-#if ROBOT_TESTBENCH
+/*
+ * scale_ms()
+ *
+ * Uses the command parameter as a multiplier.
+ *
+ * If param == 0, treat it as 1 so commands still produce a visible action.
+ */
 static int32_t scale_ms(uint32_t base, uint8_t param)
 {
-    uint32_t k = (param == 0) ? 1u : (uint32_t)param;
+    uint32_t k = (param == 0u) ? 1u : (uint32_t)param;
     return (int32_t)(base * k);
 }
-#endif
 
+/*
+ * Executor_Reset()
+ *
+ * Clears the stored local program and resets executor runtime state.
+ *
+ * This is used when the robot enters ST_INIT.
+ */
 void Executor_Reset(void)
 {
     for (int i = 0; i < MAX_CMDS; i++) {
-        prog[i].op = 0;
-        prog[i].param = 0;
+        prog[i].op = 0u;
+        prog[i].param = 0u;
     }
+
     prog_len = MAX_CMDS;
-    i_cmd = 0;
+    i_cmd = 0u;
     remaining_ms = 0;
-    waiting_for_motion = 0;
 }
 
+/*
+ * Executor_Load()
+ *
+ * Copies a new command program into the executor.
+ *
+ * app.c calls this after a valid program has been captured from the
+ * chalkboard/PISO interface.
+ */
 void Executor_Load(const Cmd *cmds, uint8_t n)
 {
     if (n > MAX_CMDS) n = MAX_CMDS;
+
     prog_len = n;
-    for (uint8_t i = 0; i < prog_len; i++) prog[i] = cmds[i];
+
+    for (uint8_t i = 0; i < prog_len; i++) {
+        prog[i] = cmds[i];
+    }
+
+    /* Clear any unused tail entries for safety/debug clarity */
+    for (uint8_t i = prog_len; i < MAX_CMDS; i++) {
+        prog[i].op = 0u;
+        prog[i].param = 0u;
+    }
 }
 
+/*
+ * StopCmd()
+ *
+ * Cleans up the hardware side effects of the command that just finished.
+ *
+ * Motion commands must stop the motors.
+ * Beep commands must stop the sound output.
+ * LED pattern commands do not need explicit cleanup here because the
+ * actuator layer restores the state color when appropriate.
+ */
 static void StopCmd(const Cmd *c)
 {
     switch (c->op) {
-#if ROBOT_TESTBENCH
         case 1: /* forward */
         case 2: /* left */
         case 3: /* right */
         case 4: /* spin */
             Actuators_StopMotion();
             break;
-#endif
+
         case 6: /* beep */
             Actuators_BeepStop();
             break;
@@ -84,113 +165,129 @@ static void StopCmd(const Cmd *c)
     }
 }
 
+/*
+ * StartCmd()
+ *
+ * Starts the currently selected command and sets its duration.
+ *
+ * The actual actuator behavior is delegated to actuators.c.
+ * This function decides:
+ *   - which action to start
+ *   - how long it should run
+ *   - what debug information to print
+ */
 static void StartCmd(const Cmd *c)
 {
     remaining_ms = 0;
-    waiting_for_motion = 0;
 
-#if ROBOT_TESTBENCH
     printf("[EXEC] slot=%u op=%u param=%u\r\n",
            (unsigned)i_cmd,
            (unsigned)c->op,
            (unsigned)c->param);
 
-    if (c->op <= 7) {
+    /*
+     * These helpers are kept for compatibility with the existing actuator API.
+     * Some may be no-ops in the final hardware, but they are still useful as
+     * stable interface points.
+     */
+    if (c->op <= 7u) {
         Actuators_ShowOpcode(c->op);
         Actuators_ShowBasicCommand(c->op);
     }
 
-    if (c->op >= 4) {
+    /*
+     * For opcodes 4..7, temporarily override the RGB color to represent the
+     * current command. For simpler motion commands, restore the FSM state color.
+     */
+    if (c->op >= 4u) {
         Actuators_SetCommandColor(c->op);
     } else {
         Actuators_RestoreStateColor();
     }
-#endif
 
     switch (c->op) {
         case 0: /* NOP */
-#if ROBOT_TESTBENCH
-            remaining_ms = 700;   /* visible pause for NOP LED */
-#else
-            remaining_ms = 0;
-#endif
+            remaining_ms = NOP_MS_DEFAULT;
             break;
 
         case 1: /* Forward */
-#if ROBOT_TESTBENCH
-            Actuators_Forward(scale_steps(STEPS_FORWARD_UNIT, c->param));
+            Actuators_Forward(0u);
             remaining_ms = scale_ms(FWD_MS_UNIT, c->param);
-#else
-            waiting_for_motion = 1;
-            Actuators_Forward(scale_steps(STEPS_FORWARD_UNIT, c->param));
-#endif
             break;
 
         case 2: /* Turn Left */
-#if ROBOT_TESTBENCH
-            Actuators_TurnLeft90(scale_steps(STEPS_TURN_90, c->param));
+            Actuators_TurnLeft90(0u);
             remaining_ms = scale_ms(TURN_MS_90, c->param);
-#else
-            waiting_for_motion = 1;
-            Actuators_TurnLeft90(scale_steps(STEPS_TURN_90, c->param));
-#endif
             break;
 
         case 3: /* Turn Right */
-#if ROBOT_TESTBENCH
-            Actuators_TurnRight90(scale_steps(STEPS_TURN_90, c->param));
+            Actuators_TurnRight90(0u);
             remaining_ms = scale_ms(TURN_MS_90, c->param);
-#else
-            waiting_for_motion = 1;
-            Actuators_TurnRight90(scale_steps(STEPS_TURN_90, c->param));
-#endif
             break;
 
         case 4: /* Spin */
-#if ROBOT_TESTBENCH
-            Actuators_Spin(scale_steps(STEPS_SPIN_360, c->param));
+            Actuators_Spin(0u);
             remaining_ms = scale_ms(SPIN_MS_360, c->param);
-#else
-            waiting_for_motion = 1;
-            Actuators_Spin(scale_steps(STEPS_SPIN_360, c->param));
-#endif
             break;
 
         case 5: /* LED pattern A */
             Actuators_LedPatternA(c->param);
-            remaining_ms = (c->param == 0) ? LED_MS_DEFAULT : (int32_t)c->param * 100;
+            remaining_ms = (c->param == 0u) ? LED_MS_DEFAULT
+                                            : (int32_t)c->param * 100;
             break;
 
         case 6: /* Beep */
             Actuators_BeepStart(c->param);
-            remaining_ms = (c->param == 0) ? BEEP_MS_DEFAULT : (int32_t)c->param * 50;
+            remaining_ms = (c->param == 0u) ? BEEP_MS_DEFAULT
+                                            : (int32_t)c->param * 50;
             break;
 
         case 7: /* LED pattern B */
             Actuators_LedPatternB(c->param);
-            remaining_ms = (c->param == 0) ? LED_MS_DEFAULT : (int32_t)c->param * 100;
+            remaining_ms = (c->param == 0u) ? LED_MS_DEFAULT
+                                            : (int32_t)c->param * 100;
             break;
 
         default:
-            /* Unknown -> safe stop */
+            /*
+             * Unknown opcodes are treated as a safety fault for this command.
+             * Stop everything and allow the executor to move on cleanly.
+             */
+            printf("[EXEC] Unknown opcode %u, stopping.\r\n", (unsigned)c->op);
             Actuators_StopAll();
+            remaining_ms = 0;
             break;
     }
 }
 
+/*
+ * Executor_Start()
+ *
+ * Begins running the currently loaded program from slot 0.
+ *
+ * Called when the FSM enters ST_ACTION.
+ */
 void Executor_Start(void)
 {
-    i_cmd = 0;
+    i_cmd = 0u;
     remaining_ms = 0;
-    waiting_for_motion = 0;
 
-    if (prog_len == 0) return;
+    if (prog_len == 0u) return;
+
     StartCmd(&prog[0]);
 }
 
+/*
+ * Advance()
+ *
+ * Ends the current command and moves to the next one.
+ *
+ * Returns:
+ *   1 if the entire program is finished
+ *   0 if another command was started
+ */
 static int Advance(void)
 {
-    /* stop current command outputs cleanly */
     StopCmd(&prog[i_cmd]);
 
     i_cmd++;
@@ -203,31 +300,34 @@ static int Advance(void)
     return 0;
 }
 
+/*
+ * Executor_Tick10ms()
+ *
+ * Main periodic executor service.
+ *
+ * This function is called every 10 ms while the FSM is in ST_ACTION.
+ * It decreases the remaining time of the active command and advances to the
+ * next command when the current one expires.
+ *
+ * Returns:
+ *   1 when the entire program has finished
+ *   0 while execution is still in progress
+ */
 int Executor_Tick10ms(void)
 {
-    if (prog_len == 0) return 1;
-
-    
-
-    #if !ROBOT_TESTBENCH
-    if (waiting_for_motion) {
-        /* Wait until stepper finishes */
-        if (!Stepper_IsBusy()) {
-            return Advance();
-        }
-        return 0;
-    }
-    #endif
+    if (prog_len == 0u) return 1;
 
     if (remaining_ms > 0) {
         remaining_ms -= 10;
         if (remaining_ms <= 0) {
             return Advance();
         }
-    } else {
-        /* If non-motion had no duration, advance immediately */
-        return Advance();
+        return 0;
     }
 
-    return 0;
+    /*
+     * Commands with zero duration are treated as instantaneous and the
+     * executor advances immediately.
+     */
+    return Advance();
 }

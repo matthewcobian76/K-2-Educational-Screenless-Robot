@@ -2,18 +2,18 @@
 #include <stdint.h>
 
 /*
- * UART-over-IR packet format (Chalkboard -> Robot):
+ * ir_proto.h
  *
- *   0x55 0x55 0x55   preamble
- *   0x7E             start
- *   ver              version
- *   0x10             count (16)
- *   payload[16]      16 bytes, each byte: (param<<3) | opcode
- *   checksum         XOR of ver, count, payload bytes
- *   0x7F             end
+ * Legacy UART-over-IR packet definitions.
  *
- * opcode = bits[2:0] (0..7)
- * param  = bits[7:3] (0..31)
+ * In the current final robot direction, the UART parser path is no longer
+ * the main programming method. This header is being kept temporarily
+ * because it still defines:
+ *   - Cmd
+ *   - MAX_CMDS
+ *
+ * Once the project is stable, move Cmd and MAX_CMDS into a dedicated
+ * commands.h file and retire ir_proto.* entirely if no UART parser remains.
  */
 
 typedef struct {
@@ -24,13 +24,5 @@ typedef struct {
 #define MAX_CMDS 16
 
 void IRProto_Reset(void);
-
-/*
- * Returns:
- *   0  = still parsing / no complete packet yet
- *   1  = complete valid program received
- *  -1  = detected an error (checksum, framing, wrong count)
- */
 int IRProto_FeedByte(uint8_t b);
-
 void IRProto_GetProgram(Cmd out[MAX_CMDS]);

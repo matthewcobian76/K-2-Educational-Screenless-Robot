@@ -2,18 +2,20 @@
 #include <stdint.h>
 
 /*
- * app.h / app.c
- * --------------
- * This is the "application layer entry point".
+ * app.h
+ *
+ * Top-level application layer entry point.
  *
  * main.c calls:
- *   App_Init()  - initialize software state (FSM, parser, executor, drivers)
- *   App_Start() - start interrupts (USART6 RX, etc.)
- *   App_Task()  - run forever in main loop:
- *                - parse incoming UART bytes (from ring buffer)
- *                - detect disconnects (no UART activity)
- *                - dispatch events to the FSM
- *                - tick the ACTION executor (10ms)
+ *   App_Init()  - initialize software state and modules
+ *   App_Start() - start any runtime services that need a post-init hook
+ *   App_Task()  - run forever in the main loop
+ *
+ * Final robot behavior:
+ *   - one combined button on PA0
+ *   - PISO/chalkboard read path is the programming source
+ *   - no UART-over-IR packet parser in the final design
+ *   - executor advances command playback every 10 ms
  */
 
 void App_Init(void);

@@ -2,113 +2,142 @@
 
 #include <stdio.h>
 #include "stm32f4xx_hal.h"
-// #include "stm32f4xx_hal_usart.h"
-// #include "stm32f4xx_ll_usart.h"
-// #include "Uart.h"              /* for huart6 */
 #include "board_pins.h"
-#include "uln2003.h"
-#include "piso_program.h"
 
+#include "piso_program.h"
 #include "app_fsm.h"
-#include "ir_proto.h"
 #include "executor.h"
 #include "actuators.h"
-#include "stepper.h"
+#include "uln2003.h"
 
-#if !ROBOT_TESTBENCH
-#include "stm32f4xx_hal_usart.h"
-#include "stm32f4xx_ll_usart.h"
-#include "Uart.h"
-#endif
+/*
+ * app.c
+ *
+ * This file is the main "application logic" layer of the robot.
+ *
+ * It sits between:
+ *   - low-level hardware setup (gpio.c, main.c)
+ *   - the high-level state machine (app_fsm.c)
+ *   - the command executor (executor.c)
+ *   - hardware actions (actuators.c / uln2003.c)
+ *
+ * Final robot behavior implemented here:
+ *   - one combined button on PA0
+ *   - when the button is pressed:
+ *       1) try to read a new program from the chalkboard/PISO interface
+ *       2) if valid program data is found, store that new program
+ *       3) otherwise, if a program is already stored, execute it
+ *
+ * This file owns:
+ *   - the application event queue
+ *   - button debounce handling
+ *   - the stored program buffer
+ *   - periodic 10 ms task timing
+ */
 
-/* Tunables */
-#define APP_TICK_MS               10u
-#define IR_DISCONNECT_MS         600u
-#define BUTTON_DEBOUNCE_MS        50u
+/* Tunable timing constants */
+/*
+ * APP_TICK_MS:
+ *   main periodic software tick interval used for executor progress.
+ *
+ * BUTTON_DEBOUNCE_MS:
+ *   minimum time between recognized button presses.
+ */
+#define APP_TICK_MS            10u
+#define BUTTON_DEBOUNCE_MS     50u
 
-/* RX ring buffer for UART bytes (ISR writes, main reads) */
-#define RX_RING_SIZE              128u
+/* Event queue sizing */
+/*
+ * Events can be posted from interrupt context and consumed in main context.
+ * This queue is intentionally small because the robot behavior is simple.
+ */
+#define EVT_Q_SIZE             16u
 
-/* Event queue (ISR can post, main consumes) */
-#define EVT_Q_SIZE                16u
-
-/* -------------------- Module state -------------------- */
-static volatile uint8_t  rx_ring[RX_RING_SIZE];
-static volatile uint16_t rx_w = 0;
-static volatile uint16_t rx_r = 0;
-
+/* Module state */
+/*
+ * evt_q / evt_w / evt_r:
+ *   ring buffer holding pending FSM events.
+ *
+ * last_action_btn_ms:
+ *   used to debounce the single combined button.
+ *
+ * action_btn_request:
+ *   set in the EXTI callback, then handled later in App_Task() so that the
+ *   real work happens in normal main-loop context instead of interrupt context.
+ *
+ * last_tick_ms:
+ *   tracks the 10 ms periodic executor update timing.
+ *
+ * program_buf:
+ *   the currently stored program that the robot will execute.
+ */
 static volatile FsmEvent_t evt_q[EVT_Q_SIZE];
 static volatile uint8_t evt_w = 0;
 static volatile uint8_t evt_r = 0;
 
-static volatile uint32_t last_uart_ms = 0;
 static volatile uint32_t last_action_btn_ms = 0;
-static volatile uint32_t last_program_btn_ms = 0;
+static volatile uint8_t action_btn_request = 0;
 
 static uint32_t last_tick_ms = 0;
 
-static uint8_t rx_byte_isr = 0;
-
-/* latest decoded program */
+/* Latest stored program */
 static Cmd program_buf[MAX_CMDS];
 
-#if ROBOT_TESTBENCH
-static volatile uint8_t tb_program_request = 0;
-static uint32_t tb_rng = 0x13579BDFu;
-#endif
+/* Private helper functions */
 
-/* -------------------- Helpers -------------------- */
+/*
+ * PostEventFromISR()
+ *
+ * Adds a new event to the ring buffer.
+ *
+ * Safe to use from interrupt context because it only updates the write index
+ * and writes one event entry. If the queue is full, the event is dropped.
+ */
 static void PostEventFromISR(FsmEvent_t ev)
 {
     uint8_t next = (uint8_t)((evt_w + 1u) % EVT_Q_SIZE);
-    if (next == evt_r) return; /* full */
+    if (next == evt_r) return; /* queue full */
     evt_q[evt_w] = ev;
     evt_w = next;
 }
 
+/*
+ * PopEvent()
+ *
+ * Removes the next pending event from the queue.
+ *
+ * Returns:
+ *   1 if an event was available
+ *   0 if the queue was empty
+ */
 static int PopEvent(FsmEvent_t *out)
 {
     if (evt_r == evt_w) return 0;
+
     *out = evt_q[evt_r];
     evt_r = (uint8_t)((evt_r + 1u) % EVT_Q_SIZE);
     return 1;
 }
 
-static void RxPushFromISR(uint8_t b)
-{
-    uint16_t next = (uint16_t)((rx_w + 1u) % RX_RING_SIZE);
-    if (next == rx_r) return; /* overflow drop */
-    rx_ring[rx_w] = b;
-    rx_w = next;
-}
-
-static int RxPop(uint8_t *out)
-{
-    if (rx_r == rx_w) return 0;
-    *out = rx_ring[rx_r];
-    rx_r = (uint16_t)((rx_r + 1u) % RX_RING_SIZE);
-    return 1;
-}
-
+/*
+ * ButtonIsPressed()
+ *
+ * Helper for reading a button that may be active-high or active-low.
+ *
+ * In the final robot, the button is active-low:
+ *   pressed = pin reads low
+ */
 static int ButtonIsPressed(GPIO_TypeDef *port, uint16_t pin, uint8_t active_low)
 {
     GPIO_PinState s = HAL_GPIO_ReadPin(port, pin);
     return active_low ? (s == GPIO_PIN_RESET) : (s == GPIO_PIN_SET);
 }
 
-#if ROBOT_TESTBENCH
-// static uint32_t TbRand32(void)
-// {
-//     /* xorshift32 */
-//     uint32_t x = tb_rng;
-//     if (x == 0u) x = 0xA341316Cu;
-//     x ^= x << 13;
-//     x ^= x >> 17;
-//     x ^= x << 5;
-//     tb_rng = x;
-//     return x;
-// }
-
+/*
+ * CmdName()
+ *
+ * Converts an opcode to a human-readable string for debug printing.
+ */
 static const char *CmdName(uint8_t op)
 {
     switch (op) {
@@ -124,36 +153,17 @@ static const char *CmdName(uint8_t op)
     }
 }
 
-// static void BuildBenchProgram(Cmd out[MAX_CMDS])
-// {
-//     uint8_t i;
-
-//     for (i = 0; i < MAX_CMDS; i++) {
-//         out[i].op = 0u;
-//         out[i].param = 0u;
-//     }
-
-// #if TESTBENCH_RANDOM_PROGRAM
-//     {
-//         uint8_t n = (uint8_t)((TbRand32() % MAX_CMDS) + 1u); /* 1..16 real commands */
-//         for (i = 0; i < n; i++) {
-//             out[i].op = (uint8_t)((TbRand32() % 7u) + 1u);   /* 1..7, avoid NOP */
-//             out[i].param = (uint8_t)((TbRand32() % 4u) + 1u);/* small visible placeholder scale */
-//         }
-//     }
-// #else
-//     /* Fixed canned program for easier first bring-up */
-//     out[0].op = 5; out[0].param = 2; /* LED_A */
-//     out[1].op = 6; out[1].param = 3; /* BEEP */
-//     out[2].op = 1; out[2].param = 1; /* FORWARD */
-//     out[3].op = 2; out[3].param = 1; /* LEFT */
-//     out[4].op = 7; out[4].param = 2; /* LED_B */
-// #endif
-// }
-
+/*
+ * PrintProgram()
+ *
+ * Prints the stored/decoded command list to the debug console.
+ *
+ * This is useful while tuning the PISO/chalkboard read path and confirming
+ * that the robot interpreted the incoming bits correctly.
+ */
 static void PrintProgram(const Cmd cmds[MAX_CMDS])
 {
-    printf("[TB] Loaded program slots:\r\n");
+    printf("[APP] Loaded program slots:\r\n");
     for (uint8_t i = 0; i < MAX_CMDS; i++) {
         printf("  [%02u] op=%u (%s), param=%u\r\n",
                (unsigned)i,
@@ -163,52 +173,83 @@ static void PrintProgram(const Cmd cmds[MAX_CMDS])
     }
 }
 
-// static void BuildProgramPacket(const Cmd cmds[MAX_CMDS], uint8_t *pkt, uint8_t *len_out)
-// {
-//     uint8_t idx = 0;
-//     uint8_t cksum = 0;
-//     uint8_t ver = 1u;
-//     uint8_t count = MAX_CMDS;
+/*
+ * ProgramHasAnyOpcode()
+ *
+ * Returns 1 if the decoded program contains at least one non-NOP command.
+ *
+ * Used as a simple validity check so the robot does not accept an empty/
+ * meaningless program as a real one.
+ */
+static uint8_t ProgramHasAnyOpcode(const Cmd cmds[MAX_CMDS])
+{
+    for (uint8_t i = 0; i < MAX_CMDS; i++) {
+        if (cmds[i].op != 0u) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
 
-//     pkt[idx++] = 0x55u;
-//     pkt[idx++] = 0x55u;
-//     pkt[idx++] = 0x55u;
-//     pkt[idx++] = 0x7Eu;
+/*
+ * BitsAllZero() / BitsAllOne()
+ *
+ * Helpers used as simple sanity checks for the raw bitstream.
+ *
+ * If the entire bitstream is all 0s or all 1s, that usually means the robot
+ * did not actually receive a meaningful program from the chalkboard.
+ */
+static uint8_t BitsAllZero(const uint8_t bits[PISO_BIT_COUNT])
+{
+    for (uint8_t i = 0; i < PISO_BIT_COUNT; i++) {
+        if (bits[i] != 0u) return 0u;
+    }
+    return 1u;
+}
 
-//     pkt[idx++] = ver;
-//     cksum ^= ver;
+static uint8_t BitsAllOne(const uint8_t bits[PISO_BIT_COUNT])
+{
+    for (uint8_t i = 0; i < PISO_BIT_COUNT; i++) {
+        if (bits[i] != 1u) return 0u;
+    }
+    return 1u;
+}
 
-//     pkt[idx++] = count;
-//     cksum ^= count;
-
-//     for (uint8_t i = 0; i < MAX_CMDS; i++) {
-//         uint8_t b = (uint8_t)(((cmds[i].param & 0x1Fu) << 3) | (cmds[i].op & 0x07u));
-//         pkt[idx++] = b;
-//         cksum ^= b;
-//     }
-
-//     pkt[idx++] = cksum;
-//     pkt[idx++] = 0x7Fu;
-
-//     *len_out = idx;
-// }
-
-static void InjectBenchProgram(void)
+/*
+ * TryLoadProgramFromPISO()
+ *
+ * Attempts to capture a new program from the chalkboard/PISO interface.
+ *
+ * Process:
+ *   1) read the raw serial bits through piso_program.c
+ *   2) decode those bits into Cmd entries
+ *   3) reject obviously invalid captures
+ *   4) if valid, store the new program and hand it to the executor
+ *
+ * Returns:
+ *   1 if a valid-looking program was captured
+ *   0 if no usable program was found
+ *
+ * Current validity heuristics:
+ *   - reject all-0 bitstreams
+ *   - reject all-1 bitstreams
+ *   - reject programs that decode entirely to NOP
+ *
+ * This is intentionally simple and can be refined later if needed.
+ */
+static uint8_t TryLoadProgramFromPISO(void)
 {
     uint8_t bits[PISO_BIT_COUNT] = {0};
     Cmd temp[MAX_CMDS];
 
-    if (AppFSM_GetState() == ST_ACTION) {
-        printf("[TB] PROGRAM press ignored during ACTION.\r\n");
-        return;
-    }
-
-    /* Read the real PISO hardware */
+    /* Read raw bits from the chalkboard/PISO interface */
     PISO_ReadBits(bits);
+
+    /* Convert those bits into robot commands */
     PISO_DecodeBitsToProgram(bits, temp);
 
-    printf("\r\n[TB] PROGRAM button pressed -> reading PISO hardware\r\n");
-    printf("[TB] Raw bits: ");
+    printf("\r\n[APP] Button press -> reading PISO/chalkboard\r\n");
+    printf("[APP] Raw bits: ");
     for (uint8_t i = 0; i < PISO_BIT_COUNT; i++) {
         printf("%u", (unsigned)bits[i]);
     }
@@ -216,96 +257,173 @@ static void InjectBenchProgram(void)
 
     PrintProgram(temp);
 
-    for (int i = 0; i < MAX_CMDS; i++) {
+    /* Reject obvious invalid captures */
+    if (BitsAllZero(bits) || BitsAllOne(bits)) {
+        printf("[APP] PISO read rejected: bitstream is all 0s or all 1s.\r\n");
+        return 0u;
+    }
+
+    if (!ProgramHasAnyOpcode(temp)) {
+        printf("[APP] PISO read rejected: decoded program is all NOPs.\r\n");
+        return 0u;
+    }
+
+    /* Store the newly captured program */
+    for (uint8_t i = 0; i < MAX_CMDS; i++) {
         program_buf[i] = temp[i];
     }
 
+    /*
+     * Hand the new program to the executor so that when ACTION starts,
+     * the executor runs the latest stored command sequence.
+     */
     Executor_Load(program_buf, MAX_CMDS);
 
-    last_uart_ms = HAL_GetTick();
-    printf("[TB] Posting EV_UART_ACTIVITY + EV_PROGRAM_OK\r\n");
-    PostEventFromISR(EV_UART_ACTIVITY);
-    PostEventFromISR(EV_PROGRAM_OK);
+    printf("[APP] Program captured successfully.\r\n");
+    return 1u;
 }
-#endif
 
-/* -------------------- Public API -------------------- */
+/* Public API */
+
+/*
+ * App_Init()
+ *
+ * Initializes all application-level modules and software state.
+ *
+ * This function is called once from main.c after low-level hardware
+ * initialization is complete.
+ */
 void App_Init(void)
 {
     Actuators_Init();
     Executor_Reset();
-    IRProto_Reset();
-
     AppFSM_Init();
 
-    /* clear program buffer */
-    for (int i = 0; i < MAX_CMDS; i++) {
-        program_buf[i].op = 0;
-        program_buf[i].param = 0;
+    /* Start with an empty stored program */
+    for (uint8_t i = 0; i < MAX_CMDS; i++) {
+        program_buf[i].op = 0u;
+        program_buf[i].param = 0u;
     }
     Executor_Load(program_buf, MAX_CMDS);
 
-    last_uart_ms = HAL_GetTick();
     last_action_btn_ms = HAL_GetTick();
-    last_program_btn_ms = HAL_GetTick();
     last_tick_ms = HAL_GetTick();
 
-#if ROBOT_TESTBENCH
-    tb_rng ^= HAL_GetTick();
-    tb_rng ^= 0x9E3779B9u;
-    printf("\r\n[TB] Robot test-bench mode enabled.\r\n");
-    printf("[TB] ACTION button  : PA0 / CN8 A0\r\n");
-    printf("[TB] PROGRAM button : PA1 / CN8 A1\r\n");
-    printf("[TB] Start should do nothing until a program is injected.\r\n");
-#endif
+    printf("\r\n[APP] Final robot mode enabled.\r\n");
+    printf("[APP] Combined button : PA0\r\n");
+    printf("[APP] PISO interface  : PC1 data, PA10 clock, PB3 SH/LD\r\n");
+    printf("[APP] Button behavior :\r\n");
+    printf("       - if valid chalkboard data is present, store a new program\r\n");
+    printf("       - otherwise, run the currently stored program\r\n");
 
-    /* Finish init immediately (state exists mostly for conceptual clarity) */
+    /*
+     * The FSM begins in ST_INIT.
+     * Post EV_INIT_DONE so the FSM can move into its normal idle state.
+     */
     PostEventFromISR(EV_INIT_DONE);
 }
 
+/*
+ * App_Start()
+ *
+ * Reserved for any post-initialization startup behavior.
+ *
+ * In the final PISO-based design, there is no UART receive path to start,
+ * so this function is intentionally empty for now.
+ */
 void App_Start(void)
 {
-  #if !ROBOT_TESTBENCH
-    (void)HAL_UART_Receive_IT(&huart6, &rx_byte_isr, 1);
-#endif
+    /* No UART IR receive path in the final PISO-based design */
 }
 
+/*
+ * App_Task()
+ *
+ * Main application task function.
+ *
+ * This is called repeatedly from the superloop in main.c.
+ *
+ * Responsibilities:
+ *   - keep ULN2003 stepping service alive
+ *   - handle deferred button requests
+ *   - periodically advance the executor while in ACTION state
+ *   - dispatch queued events to the FSM
+ */
 void App_Task(void)
 {
     const uint32_t now = HAL_GetTick();
 
-#if ROBOT_TESTBENCH
+    /*
+     * Always service the dual ULN2003 motor driver task.
+     * This keeps the motor phases advancing while motion commands are active.
+     */
     ULN2003_Task();
+    
+    /*
+    * Service actuator-side timed effects, mainly RGB blinking/flashing logic.
+    */
+    Actuators_Task();
 
-    if (tb_program_request) {
-        printf("[TB] PROGRAM request seen in main loop\r\n");
-        tb_program_request = 0u;
-        InjectBenchProgram();
-    }
-#endif
+    /*
+     * Handle the button request in normal main-loop context instead of inside
+     * the interrupt callback.
+     */
+    if (action_btn_request) {
+        RobotState_t st;
 
-    /* 1) Drain UART bytes and feed parser (main context) */
-    uint8_t b;
-    while (RxPop(&b)) {
-        int r = IRProto_FeedByte(b);
-        if (r == 1) {
-            IRProto_GetProgram(program_buf);
-            Executor_Load(program_buf, MAX_CMDS);
-            PostEventFromISR(EV_PROGRAM_OK);
-        } else if (r < 0) {
-            PostEventFromISR(EV_PROGRAM_FAIL);
-        }
-    }
+        action_btn_request = 0u;
+        st = AppFSM_GetState();
 
-    /* 2) Periodic 10ms tick: disconnect detect + executor progress */
-    if ((uint32_t)(now - last_tick_ms) >= APP_TICK_MS) {
-        last_tick_ms += APP_TICK_MS;
+        /* Ignore presses while already executing a program */
+        if (st == ST_ACTION) {
+            printf("[APP] Button press ignored during ACTION.\r\n");
+        } else {
+            uint8_t got_program = TryLoadProgramFromPISO();
 
-        if (AppFSM_GetState() == ST_PROGRAMMING) {
-            if ((uint32_t)(now - last_uart_ms) > IR_DISCONNECT_MS) {
-                PostEventFromISR(EV_IR_DISCONNECT);
+            if (got_program) {
+                /*
+                 * We are still reusing the old event name EV_UART_ACTIVITY
+                 * for compatibility with the FSM, even though the source is
+                 * now PISO/chalkboard activity rather than UART.
+                 */
+                if (st == ST_ERROR) {
+                    /*
+                     * If the robot is currently in ERROR, reset back to INIT
+                     * before retrying the program load sequence.
+                     */
+                    PostEventFromISR(EV_RESET);
+                    PostEventFromISR(EV_INIT_DONE);
+                }
+
+                PostEventFromISR(EV_UART_ACTIVITY);
+                PostEventFromISR(EV_PROGRAM_OK);
+            } else if (st == ST_IDLE_PROGRAMMED) {
+                /*
+                 * No new valid program was found, so if one is already stored,
+                 * pressing the button means "run the stored program."
+                 */
+                printf("[APP] No new valid program detected; executing stored program.\r\n");
+                PostEventFromISR(EV_ACTION_BUTTON);
+            } else {
+                /*
+                * No new program was found and nothing useful is already stored.
+                * Show a temporary red warning flash so the user gets immediate feedback.
+                */
+                printf("[APP] No valid program detected and no stored program to run.\r\n");
+                Actuators_NotifyNoProgramFlash();
             }
         }
+    }
+
+    /*
+     * Periodic 10 ms task timing.
+     *
+     * While in ACTION state, the executor advances the currently loaded
+     * command sequence every 10 ms. When it finishes, it returns 1 so
+     * we can post EV_ACTION_DONE to the FSM.
+     */
+    if ((uint32_t)(now - last_tick_ms) >= APP_TICK_MS) {
+        last_tick_ms += APP_TICK_MS;
 
         if (AppFSM_GetState() == ST_ACTION) {
             if (Executor_Tick10ms()) {
@@ -314,30 +432,26 @@ void App_Task(void)
         }
     }
 
-    /* 3) Dispatch events to FSM */
-    FsmEvent_t ev;
-    while (PopEvent(&ev)) {
-        AppFSM_Dispatch(ev);
+    /* Dispatch all queued FSM events */
+    {
+        FsmEvent_t ev;
+        while (PopEvent(&ev)) {
+            AppFSM_Dispatch(ev);
+        }
     }
 }
 
-/* -------------------- HAL callbacks -------------------- */
-/* Put these in ONE place in your project (this file), so you don't get duplicate symbol errors. */
+/* HAL callbacks */
 
-#if !ROBOT_TESTBENCH
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
-{
-    if (huart == &huart6) {
-        last_uart_ms = HAL_GetTick();
-
-        RxPushFromISR(rx_byte_isr);
-        PostEventFromISR(EV_UART_ACTIVITY);
-
-        (void)HAL_UART_Receive_IT(&huart6, &rx_byte_isr, 1);
-    }
-}
-#endif
-
+/*
+ * HAL_GPIO_EXTI_Callback()
+ *
+ * Called by the HAL when an enabled external interrupt fires.
+ *
+ * In the final robot, this is only used for the single combined button on PA0.
+ * The callback only records a debounced request; the real logic is handled
+ * later in App_Task().
+ */
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     uint32_t now = HAL_GetTick();
@@ -346,32 +460,20 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
         if ((uint32_t)(now - last_action_btn_ms) >= BUTTON_DEBOUNCE_MS &&
             ButtonIsPressed(ACTION_BTN_GPIO_Port, ACTION_BTN_Pin, ACTION_BTN_ACTIVE_LOW)) {
             last_action_btn_ms = now;
-            PostEventFromISR(EV_ACTION_BUTTON);
+            action_btn_request = 1u;
         }
-        return;
     }
-
-    if (GPIO_Pin == PROGRAM_BTN_Pin) {
-    if ((uint32_t)(now - last_program_btn_ms) >= BUTTON_DEBOUNCE_MS &&
-        ButtonIsPressed(PROGRAM_BTN_GPIO_Port, PROGRAM_BTN_Pin, PROGRAM_BTN_ACTIVE_LOW)) {
-        last_program_btn_ms = now;
-#if ROBOT_TESTBENCH
-        printf("[TB] PROGRAM EXTI callback fired\r\n");
-        tb_program_request = 1u;
-#else
-        PostEventFromISR(EV_UART_ACTIVITY);
-#endif
-    }
-    return;
-}
 }
 
+/*
+ * HAL_TIM_PeriodElapsedCallback()
+ *
+ * Retained only as a compatibility hook.
+ *
+ * The final ULN2003-based robot does not use the old STEP/DIR timer-update
+ * path, so this callback currently does nothing.
+ */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-#if !ROBOT_TESTBENCH
-    /* Used by stepper pulse counting (TIM1 update) in the real hardware path. */
-    Stepper_OnTimerUpdate(htim);
-#else
     (void)htim;
-#endif
 }
